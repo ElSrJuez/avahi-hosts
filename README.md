@@ -39,6 +39,8 @@ Avahi is used to detect active hosts and automatically updates their names to th
 - **Flexible Hostname Suffix**: Allows setting a custom domain suffix for hostnames.
 - **Debug Mode**: Provides detailed logs for troubleshooting.
 - **Persistency**: Maintains a database of known hosts with timestamps.
+- **Safe updates**: Uses a run lock and atomic replacements for the database and generated hosts file.
+- **Interface filtering**: Ignores loopback, Docker, bridge, veth, invalid, and link-local addresses.
 
 ---
 
@@ -48,6 +50,7 @@ Avahi is used to detect active hosts and automatically updates their names to th
 - **Dependencies**:
   - `avahi-utils`: Provides the `avahi-browse` command.
   - `bash`: The script uses Bash shell features.
+  - `util-linux`: Provides `flock`, used to prevent overlapping runs.
 - **Permissions**: The script must be run with root privileges since it updates system files.
 
 ---
@@ -86,6 +89,14 @@ Avahi is used to detect active hosts and automatically updates their names to th
    sudo install -d -m 0755 /var/lib/avahi-hosts
    ```
 
+5. **Optional systemd installation**
+
+   The interactive installer uses the current dnsmasq deployment defaults (`/etc/homenet.list`, `.homenet`, `12h`, and `/usr/local/sbin/avahi-hosts.sh`):
+
+   ```bash
+   sudo ./avahi-hosts-install.sh
+   ```
+
 ---
 
 ### 5. Usage
@@ -106,8 +117,8 @@ You can also feed any other hosts-based DNS service by changing the `-f` argumen
 
 **Options**
 
-- `-f output_hosts_file`: Specify the output hosts file path (default: `/path/to/pihole/custom.list`).
-- `-s hostname_suffix`: Specify the hostname suffix for the local network (default: `.lan`).
+- `-f output_hosts_file`: Specify the output hosts file path (default: `/etc/homenet.list`).
+- `-s hostname_suffix`: Specify the hostname suffix for the local network (default: `.homenet`).
 - `-d`: Enable debug mode for detailed output.
 - `-h`: Display help message.
 
@@ -169,9 +180,14 @@ To:
 # x=desired_purge_time_in_minutes
 ```
 
-#### Hostname Suffix
+#### Hostname Suffix and Preferred Interface
 
-If your network uses a different domain suffix, use the `-s` option to specify it when running the script.
+If your network uses a different domain suffix, use the `-s` option to specify it when running the script. The optional `AVAHI_HOSTS_PREFERRED_INTERFACE` environment variable selects the preferred interface when a host is visible on multiple interfaces. For example:
+
+```bash
+sudo AVAHI_HOSTS_PREFERRED_INTERFACE=eth0 \
+  /usr/local/sbin/avahi-hosts.sh -d -f /etc/homenet.list -s .homenet
+```
 
 ---
 
@@ -188,15 +204,20 @@ To run the script automatically every 12 hours, you can use either **systemd tim
    sudo nano /etc/systemd/system/avahi-hosts.service
    ```
 
-   **Content:**
+   The checked-in service is configured for the current dnsmasq deployment. Its important settings are:
 
-   ```
+   ```ini
    [Unit]
-   Description=Avahi Hosts Script for PiHole
+   Description=Update generated hosts file from Avahi scan
+   After=network-online.target avahi-daemon.service dnsmasq.service
+   Wants=network-online.target
 
    [Service]
    Type=oneshot
-   ExecStart=/usr/local/sbin/avahi-hosts.sh -f /etc/pihole/custom.list
+   Environment=AVAHI_HOSTS_PREFERRED_INTERFACE=eth0
+   ExecStart=/usr/local/sbin/avahi-hosts.sh -d -f /etc/homenet.list -s .homenet
+   ExecStartPost=/usr/bin/systemctl reload dnsmasq.service
+   User=root
    ```
 
 2. **Create a systemd Timer File**
@@ -241,7 +262,7 @@ To run the script automatically every 12 hours, you can use either **systemd tim
 To troubleshoot, run the script in debug mode:
 
 ```bash
-sudo avahi-hosts.sh -d -f /etc/pihole/custom.list
+sudo /usr/local/sbin/avahi-hosts.sh -d -f /etc/homenet.list -s .homenet
 ```
 
 This will output detailed information about the discovery process, host selection, and any issues encountered.

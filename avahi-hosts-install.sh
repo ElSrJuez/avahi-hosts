@@ -16,26 +16,34 @@ REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 SRC_SCRIPT="${REPO_DIR}/avahi-hosts.sh"  
 [[ -f $SRC_SCRIPT ]] || die "Cannot find ${SRC_SCRIPT}"  
   
-DST_SCRIPT="/usr/local/bin/avahi-hosts.sh"  
+DST_SCRIPT="/usr/local/sbin/avahi-hosts.sh"
 SERVICE_FILE="/etc/systemd/system/avahi-hosts.service"  
 TIMER_FILE="/etc/systemd/system/avahi-hosts.timer"  
   
 #── gather user input (with sensible defaults) ───────────────────────────────  
-default_custom="/etc/pihole/custom.list"  
-[[ -f $default_custom ]] || default_custom="/var/lib/pihole/custom.list"  
+default_custom="/etc/homenet.list"
   
-read -r -p "Path to Pi-hole custom.list [${default_custom}]: " CUSTOM_LIST  
+read -r -p "Path to generated hosts file [${default_custom}]: " CUSTOM_LIST
 CUSTOM_LIST="${CUSTOM_LIST:-$default_custom}"  
   
-read -r -p "Hostname suffix to use [.lan]: " HOST_SUFFIX  
-HOST_SUFFIX="${HOST_SUFFIX:-.lan}"  
-  
-read -r -p "Run every … (systemd time, e.g. 1h, 30min) [1h]: " RUN_EVERY  
-RUN_EVERY="${RUN_EVERY:-1h}"  
+read -r -p "Hostname suffix to use [.homenet]: " HOST_SUFFIX
+HOST_SUFFIX="${HOST_SUFFIX:-.homenet}"
+
+read -r -p "Preferred network interface (optional) [eth0]: " PREFERRED_INTERFACE
+PREFERRED_INTERFACE="${PREFERRED_INTERFACE:-eth0}"
+
+read -r -p "Run every … (systemd time, e.g. 1h, 30min) [12h]: " RUN_EVERY
+RUN_EVERY="${RUN_EVERY:-12h}"
+
+[[ "$CUSTOM_LIST" != *[[:space:]]* ]] || die "The hosts file path cannot contain whitespace."
+[[ "$HOST_SUFFIX" =~ ^[A-Za-z0-9._-]+$ ]] || die "The hostname suffix contains invalid characters."
+[[ "$PREFERRED_INTERFACE" =~ ^[A-Za-z0-9_.-]+$ ]] || die "The network interface contains invalid characters."
+[[ "$RUN_EVERY" != *[[:space:]]* ]] || die "The timer interval cannot contain whitespace."
   
 say "Summary:"  
 echo "  custom.list : ${CUSTOM_LIST}"  
 echo "  suffix      : ${HOST_SUFFIX}"  
+echo "  interface   : ${PREFERRED_INTERFACE}"
 echo "  interval    : ${RUN_EVERY}"  
 echo  
   
@@ -65,15 +73,17 @@ fi
 say "Writing ${SERVICE_FILE}"  
 cat > "$SERVICE_FILE" <<EOF  
 [Unit]  
-Description=Update Pi-hole custom.list from Avahi scan  
-After=network-online.target  
+Description=Update generated hosts file from Avahi scan
+After=network-online.target avahi-daemon.service dnsmasq.service
 Wants=network-online.target  
   
 [Service]  
 Type=oneshot  
-ExecStart=/usr/local/bin/avahi-hosts.sh -f ${CUSTOM_LIST} -s ${HOST_SUFFIX}  
-User=root  
-EOF  
+Environment=AVAHI_HOSTS_PREFERRED_INTERFACE=${PREFERRED_INTERFACE}
+ExecStart=/usr/local/sbin/avahi-hosts.sh -f ${CUSTOM_LIST} -s ${HOST_SUFFIX}
+ExecStartPost=/usr/bin/systemctl reload dnsmasq.service
+User=root
+EOF
   
 #── 3. write the timer unit ──────────────────────────────────────────────────  
 say "Writing ${TIMER_FILE}"  
@@ -82,13 +92,13 @@ cat > "$TIMER_FILE" <<EOF
 Description=Run avahi-hosts.sh every ${RUN_EVERY}  
   
 [Timer]  
-OnBootSec=10min  
+OnBootSec=15min
 OnUnitActiveSec=${RUN_EVERY}  
 Persistent=true  
   
 [Install]  
-WantedBy=timers.target  
-EOF  
+WantedBy=timers.target
+EOF
   
 #── 4. enable & start ────────────────────────────────────────────────────────  
 say "Reloading systemd and enabling timer"  

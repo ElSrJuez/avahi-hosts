@@ -1,10 +1,11 @@
 #!/bin/bash  
   
 # Default configuration  
-DATA_FOLDER="/var/lib/avahi-hosts/"  
+DATA_FOLDER="/var/lib/avahi-hosts"
 DB_FILE="$DATA_FOLDER/avahi_hosts.db"  # Database file to store host entries with timestamps  
-OUTPUT_HOSTS_ABSOLUTE_PATH="/path/to/pihole/custom.list"  # Default output hosts file path
-HOSTNAME_SUFFIX=".lan"  # Default hostname suffix for local network  
+OUTPUT_HOSTS_ABSOLUTE_PATH="/etc/homenet.list"  # Default output hosts file path
+HOSTNAME_SUFFIX=".homenet"  # Default hostname suffix for local network
+PREFERRED_INTERFACE="${AVAHI_HOSTS_PREFERRED_INTERFACE:-}"
   
 DEBUG=0  # Default debug mode disabled  
 PURGE_TIME_DEFAULT=2880  # Default purge time in minutes (e.g., 2 days)  
@@ -53,6 +54,29 @@ die() {
     echo "Error: $1" >&2  
     exit 1  
 }  
+
+is_usable_interface() {
+    case "$1" in
+        lo|docker*|br-*|veth*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+is_usable_ipv4() {
+    local address="$1"
+    local octet1 octet2 octet3 octet4
+
+    [[ "$address" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || return 1
+    IFS=. read -r octet1 octet2 octet3 octet4 <<< "$address"
+    ((
+        octet1 >= 1 && octet1 <= 223 &&
+        octet2 >= 0 && octet2 <= 255 &&
+        octet3 >= 0 && octet3 <= 255 &&
+        octet4 >= 1 && octet4 <= 254 &&
+        !(octet1 == 127) &&
+        !(octet1 == 169 && octet2 == 254)
+    ))
+}
   
 # Check if running as root  
 if [ "$EUID" -ne 0 ]; then  
@@ -62,8 +86,21 @@ fi
 # Create data folder if it doesn't exist  
 if ! mkdir -p "$DATA_FOLDER"; then  
     die "Failed to create data directory '$DATA_FOLDER'. Check permissions."  
-fi  
-  
+fi
+
+command -v flock >/dev/null || die "The flock command is required."
+exec 9>"$DATA_FOLDER/.lock" || die "Failed to create the run lock."
+flock -n 9 || die "Another avahi-hosts run is already in progress."
+
+# Validate the output location before discovery can change any state.
+OUTPUT_HOSTS_DIRECTORY=$(dirname -- "$OUTPUT_HOSTS_ABSOLUTE_PATH")
+if [[ ! -d "$OUTPUT_HOSTS_DIRECTORY" ]]; then
+    die "Output directory '$OUTPUT_HOSTS_DIRECTORY' does not exist."
+fi
+OUTPUT_TMP_FILE=$(mktemp "${OUTPUT_HOSTS_ABSOLUTE_PATH}.tmp.XXXXXX") || die "Failed to create a temporary hosts file."
+DB_TMP_FILE=$(mktemp "${DB_FILE}.tmp.XXXXXX") || die "Failed to create a temporary database file."
+trap 'rm -f -- "$OUTPUT_TMP_FILE" "$DB_TMP_FILE"' EXIT
+
 # Create the database file if it doesn't exist  
 if [[ ! -f "$DB_FILE" ]]; then  
     echo "Database file '$DB_FILE' does not exist. Creating a new one."  
@@ -207,7 +244,8 @@ while IFS=';' read -ra parts; do
   
         # Extract and sanitize hostname  
         hostname="${host_fullname%.*}"  # Remove .local  
-        declare -A txt_dict  
+        declare -A txt_dict
+        txt_dict=()
         for record in "${txt_records[@]}"; do  
             key="${record%%=*}"  
             value="${record#*=}"  
@@ -223,6 +261,10 @@ while IFS=';' read -ra parts; do
         # Clean the hostname  
         hostname="${hostname// /_}"  
         hostname="${hostname//[^a-zA-Z0-9_\-]/}"  
+        if [[ -z "$hostname" ]]; then
+            debug_log "Skipping discovery with an empty hostname."
+            continue
+        fi
   
         # Collect services  
         # Note: hosts can have multiple services  
@@ -234,12 +276,12 @@ while IFS=';' read -ra parts; do
         fi  
   
         # Collect hosts  
-        if [[ "$ip_address" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then  
-            current_hosts_ips["$hostname"]+="$ip_address,"  
-            current_hosts_interfaces["$hostname"]+="$interface,"  
-            debug_log "Discovered host: $hostname at IP $ip_address on interface $interface, service $service_category"  
-        else  
-            debug_log "Skipping non-IPv4 address for host $hostname: $ip_address"  
+        if is_usable_interface "$interface" && is_usable_ipv4 "$ip_address"; then
+            current_hosts_ips["$hostname"]+="$ip_address,"
+            current_hosts_interfaces["$hostname"]+="$interface,"
+            debug_log "Discovered host: $hostname at IP $ip_address on interface $interface, service $service_category"
+        else
+            debug_log "Skipping unusable address/interface for host $hostname: $ip_address on $interface"
         fi  
     fi  
 done <<< "$avahi_output"  
@@ -343,27 +385,23 @@ for hostname in "${!existing_hosts[@]}"; do
         for ip_candidate in "${!ip_interface_map[@]}"; do  
             iface="${ip_interface_map[$ip_candidate]}"  
   
-            if [[ "$iface" == "lo" || "$iface" == docker* || "$iface" == "br-"* ]]; then  
-                continue  
-            fi  
-  
-            if [[ "$ip_candidate" == "127."* || "$ip_candidate" == "172."* ]]; then  
-                continue  
-            fi  
+            if ! is_usable_interface "$iface" || ! is_usable_ipv4 "$ip_candidate"; then
+                continue
+            fi
   
             if [[ -z "$best_iface" ]]; then  
                 best_ip="$ip_candidate"  
                 best_iface="$iface"  
-            elif [[ "$best_iface" != "eth0" && "$iface" == "eth0" ]]; then  
-                best_ip="$ip_candidate"  
-                best_iface="$iface"  
-            fi  
+            elif [[ -n "$PREFERRED_INTERFACE" && "$best_iface" != "$PREFERRED_INTERFACE" && "$iface" == "$PREFERRED_INTERFACE" ]]; then
+                best_ip="$ip_candidate"
+                best_iface="$iface"
+            fi
         done  
   
-        if [[ -z "$best_ip" ]]; then  
-            debug_log "No preferred IP found for $hostname, selecting from available IPs."  
-            best_ip="${ips_array[0]}"  
-        fi  
+        if [[ -z "$best_ip" ]]; then
+            debug_log "No usable IP found for $hostname; skipping this discovery update."
+            continue
+        fi
   
         ip="$best_ip"  
         timestamp="$current_time"  
@@ -413,27 +451,23 @@ for hostname in "${!current_hosts_ips[@]}"; do
     for ip_candidate in "${!ip_interface_map[@]}"; do  
         iface="${ip_interface_map[$ip_candidate]}"  
   
-        if [[ "$iface" == "lo" || "$iface" == docker* || "$iface" == "br-"* ]]; then  
-            continue  
-        fi  
-  
-        if [[ "$ip_candidate" == "127."* || "$ip_candidate" == "172."* ]]; then  
-            continue  
-        fi  
+        if ! is_usable_interface "$iface" || ! is_usable_ipv4 "$ip_candidate"; then
+            continue
+        fi
   
         if [[ -z "$best_iface" ]]; then  
             best_ip="$ip_candidate"  
             best_iface="$iface"  
-        elif [[ "$best_iface" != "eth0" && "$iface" == "eth0" ]]; then  
-            best_ip="$ip_candidate"  
-            best_iface="$iface"  
-        fi  
+        elif [[ -n "$PREFERRED_INTERFACE" && "$best_iface" != "$PREFERRED_INTERFACE" && "$iface" == "$PREFERRED_INTERFACE" ]]; then
+            best_ip="$ip_candidate"
+            best_iface="$iface"
+        fi
     done  
   
-    if [[ -z "$best_ip" ]]; then  
-        debug_log "No preferred IP found for $hostname, selecting from available IPs."  
-        best_ip="${ips_array[0]}"  
-    fi  
+    if [[ -z "$best_ip" ]]; then
+        debug_log "No usable IP found for new host $hostname; skipping it."
+        continue
+    fi
   
     ip="$best_ip"  
     timestamp="$current_time"  
@@ -478,11 +512,18 @@ echo "Rebuilding the database file..."
             echo "#   - $host"  
         done  
     done  
-} > "$DB_FILE.tmp" || die "Failed to write to temporary database file '$DB_FILE.tmp'."  
-  
-# Replace the database file  
-if ! mv "$DB_FILE.tmp" "$DB_FILE"; then  
-    die "Failed to update database file '$DB_FILE'. Check permissions."  
+} > "$DB_TMP_FILE" || die "Failed to write to temporary database file '$DB_TMP_FILE'."
+
+if [[ -e "$DB_FILE" ]]; then
+    chmod --reference="$DB_FILE" "$DB_TMP_FILE" || die "Failed to preserve database permissions."
+    chown --reference="$DB_FILE" "$DB_TMP_FILE" || die "Failed to preserve database ownership."
+else
+    chmod 0644 "$DB_TMP_FILE" || die "Failed to set database permissions."
+fi
+
+# Replace the database file
+if ! mv -- "$DB_TMP_FILE" "$DB_FILE"; then
+    die "Failed to update database file '$DB_FILE'. Check permissions."
 fi  
   
 echo "Database file '$DB_FILE' has been updated."  
@@ -490,18 +531,28 @@ echo "Database file '$DB_FILE' has been updated."
 # Now, write the output hosts file with only 'IP hostname' entries  
 echo "Writing hosts entries to '$OUTPUT_HOSTS_ABSOLUTE_PATH'..."  
   
-{  
-    for entry in "${host_entries[@]}"; do  
-        # Extract IP and hostname from the entry  
-        # Entry format: IP hostname  # Last discovered: timestamp  
-        if [[ "$entry" =~ ^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)[[:space:]]+([^\ ]+) ]]; then  
-            ip="${BASH_REMATCH[1]}"  
-            hostname="${BASH_REMATCH[2]}"  
+{
+    for entry in "${host_entries[@]}"; do
+        # Extract IP and hostname from the entry
+        # Entry format: IP hostname  # Last discovered: timestamp
+        if [[ "$entry" =~ ^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)[[:space:]]+([^\ ]+) ]]; then
+            ip="${BASH_REMATCH[1]}"
+            hostname="${BASH_REMATCH[2]}"
             echo "$ip $hostname$HOSTNAME_SUFFIX"
-        fi  
-    done  
-} > "$OUTPUT_HOSTS_ABSOLUTE_PATH" || die "Failed to write to output hosts file '$OUTPUT_HOSTS_ABSOLUTE_PATH'. Check permissions."  
-  
+        fi
+    done
+} > "$OUTPUT_TMP_FILE" || die "Failed to write temporary hosts file '$OUTPUT_TMP_FILE'."
+
+if [[ -e "$OUTPUT_HOSTS_ABSOLUTE_PATH" ]]; then
+    chmod --reference="$OUTPUT_HOSTS_ABSOLUTE_PATH" "$OUTPUT_TMP_FILE" || die "Failed to preserve hosts file permissions."
+    chown --reference="$OUTPUT_HOSTS_ABSOLUTE_PATH" "$OUTPUT_TMP_FILE" || die "Failed to preserve hosts file ownership."
+else
+    chmod 0644 "$OUTPUT_TMP_FILE" || die "Failed to set hosts file permissions."
+fi
+
+mv -- "$OUTPUT_TMP_FILE" "$OUTPUT_HOSTS_ABSOLUTE_PATH" || die "Failed to replace hosts file '$OUTPUT_HOSTS_ABSOLUTE_PATH'."
+trap - EXIT
+
 echo "Hosts file '$OUTPUT_HOSTS_ABSOLUTE_PATH' has been updated."  
   
 echo "Script completed successfully."  

@@ -1,6 +1,11 @@
-   [Unit]  
-   Description=Update Avahi Hosts Script  
-  
-   [Service]  
-   Type=oneshot  
-   ExecStart=/usr/local/bin/avahi-hosts.sh -f /etc/pihole/custom.list  
+[Unit]
+Description=Update generated hosts file from Avahi scan
+After=network-online.target avahi-daemon.service dnsmasq.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=AVAHI_HOSTS_PREFERRED_INTERFACE=eth0
+ExecStart=/usr/local/sbin/avahi-hosts.sh -d -f /etc/homenet.list -s .homenet
+ExecStartPost=/usr/bin/systemctl reload dnsmasq.service
+User=root
